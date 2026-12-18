@@ -479,6 +479,10 @@ biconjugate gradient stabilized method, but can easily be changed with the :cpp:
 Available choices of the bottom solver are
 
 - :cpp:`MLMG::BottomSolver::bicgstab`: The default for most operators.
+  Each iteration needs three global reductions.  Each residual norm is
+  reduced together with a dot product, so on GPUs, for the cell-centered
+  and nodal operators, each reduction costs one GPU synchronization and
+  one MPI reduction.
 
 - :cpp:`MLMG::BottomSolver::cg`: The conjugate gradient method.  The
   matrix must be symmetric.

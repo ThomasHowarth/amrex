@@ -45,6 +45,79 @@ enum class BottomSolver : int {
 };
 
 /**
+ * \brief Two dot products and an infinity norm, computed and reduced together.
+ *
+ * Returned by MLLinOpT::xdotyNormInfLocal and reduced over MPI with
+ * MLDotsNormInfAllReduce, so that a Krylov solver can get all three values
+ * with one GPU reduction and one MPI reduction.
+ */
+template <typename T>
+struct MLDotsNormInf
+{
+    T dot0    = T(0); //!< First dot product
+    T dot1    = T(0); //!< Second dot product
+    T norminf = T(0); //!< Infinity norm
+};
+
+/// \cond DOXYGEN_IGNORE
+namespace detail {
+    template <typename T>
+    struct MLDotsNormInfCombine
+    {
+        MLDotsNormInf<T> operator() (MLDotsNormInf<T> const& a,
+                                     MLDotsNormInf<T> const& b) const noexcept
+        {
+            return {a.dot0 + b.dot0, a.dot1 + b.dot1, std::max(a.norminf, b.norminf)};
+        }
+    };
+}
+/// \endcond
+
+#ifdef AMREX_USE_MPI
+namespace ParallelDescriptor {
+template <typename T>
+struct Mpi_typemap<MLDotsNormInf<T>>
+{
+    static MPI_Datatype type ()
+    {
+        static MPI_Datatype mpi_type = MPI_DATATYPE_NULL;
+        if (mpi_type == MPI_DATATYPE_NULL) {
+            static_assert(std::is_trivially_copyable_v<MLDotsNormInf<T>> &&
+                          std::is_standard_layout_v<MLDotsNormInf<T>> &&
+                          sizeof(MLDotsNormInf<T>) == 3*sizeof(T),
+                          "MLDotsNormInf must be three contiguous T for MPI");
+            BL_MPI_REQUIRE( MPI_Type_contiguous(3, Mpi_typemap<T>::type(), &mpi_type) );
+            BL_MPI_REQUIRE( MPI_Type_commit(&mpi_type) );
+            m_mpi_types.push_back(&mpi_type);
+        }
+        return mpi_type;
+    }
+};
+}
+#endif
+
+/**
+ * \brief Sum the dot products and take the maximum of the infinity norm over
+ * the processes of \p comm, in one MPI reduction.
+ *
+ * The processes are combined in rank order, so all of them get the same result.
+ */
+template <typename T>
+void MLDotsNormInfAllReduce (MLDotsNormInf<T>& r, MPI_Comm comm)
+{
+#ifdef AMREX_USE_MPI
+    using DT = MLDotsNormInf<T>;
+    BL_MPI_REQUIRE( MPI_Allreduce(MPI_IN_PLACE, &r, 1,
+                                  ParallelDescriptor::Mpi_typemap<DT>::type(),
+                                  // () needed to work around PETSc macro
+                                  (ParallelDescriptor::Mpi_op<DT,detail::MLDotsNormInfCombine<T>>()),
+                                  comm) );
+#else
+    amrex::ignore_unused(r, comm);
+#endif
+}
+
+/**
  * \brief Configuration knobs for multilevel linear operators (grid agglomeration, metrics, etc.).
  *
  * The fluent setters below allow applications to toggle optional capabilities
@@ -730,6 +803,28 @@ public:
      * \param local  True to skip MPI reductions.
      */
     virtual RT xdoty (int amrlev, int mglev, const MF& x, const MF& y, bool local) const = 0;
+
+    /**
+     * \brief Up to two dot products and an infinity norm in one pass, local
+     * to this process.
+     *
+     * Returns \p x0 . \p y0 and, if \p x1 and \p y1 are not null, \p x1 . \p y1,
+     * weighted as in xdoty(), together with the infinity norm of \p z over
+     * its valid region if \p z is not null.  The results for null arguments
+     * are zero.  No MPI reduction is done: reduce the result with
+     * MLDotsNormInfAllReduce().  The default calls xdoty() and norminf();
+     * operators can override it to compute everything in one GPU reduction.
+     *
+     * \param amrlev AMR level index.
+     * \param mglev  Multigrid level index.
+     * \param x0, y0 Vectors of the first dot product.
+     * \param x1, y1 Vectors of the second dot product, or null.
+     * \param z      Vector whose infinity norm is measured, or null.
+     */
+    virtual MLDotsNormInf<RT> xdotyNormInfLocal (int amrlev, int mglev,
+                                                 const MF& x0, const MF& y0,
+                                                 const MF* x1, const MF* y1,
+                                                 const MF* z) const;
 
     /**
      * \brief Dot product over the composite AMR hierarchy, excluding cells
@@ -2499,6 +2594,24 @@ MLLinOpT<MF>::dotProductPrecond (Vector<MF const*> const& x, Vector<MF const*> c
 {
     AMREX_ALWAYS_ASSERT(NAMRLevels() == 1);
     return xdoty(0,0,*x[0],*y[0],false);
+}
+
+template <typename MF>
+auto
+MLLinOpT<MF>::xdotyNormInfLocal (int amrlev, int mglev, const MF& x0, const MF& y0,
+                                 const MF* x1, const MF* y1, const MF* z) const
+    -> MLDotsNormInf<RT>
+{
+    AMREX_ASSERT((x1 == nullptr) == (y1 == nullptr));
+    MLDotsNormInf<RT> r;
+    r.dot0 = xdoty(amrlev, mglev, x0, y0, true);
+    if (x1 != nullptr) {
+        r.dot1 = xdoty(amrlev, mglev, *x1, *y1, true);
+    }
+    if (z != nullptr) {
+        r.norminf = norminf(*z, 0, nComp(*z), IntVect(0), true);
+    }
+    return r;
 }
 
 template <typename MF>

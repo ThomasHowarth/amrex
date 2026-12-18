@@ -215,6 +215,48 @@ MLNodeLinOpT<MF>::xdoty (int amrlev, int mglev, const MF& x, const MF& y, bool l
 
 template <typename MF>
 auto
+MLNodeLinOpT<MF>::xdotyNormInfLocal (int amrlev, int mglev, const MF& x0, const MF& y0,
+                                     const MF* x1, const MF* y1, const MF* z) const
+    -> MLDotsNormInf<RT>
+{
+    AMREX_ASSERT((x1 == nullptr) == (y1 == nullptr));
+#ifdef AMREX_USE_GPU
+    if (Gpu::inLaunchRegion()) {
+        AMREX_ASSERT(amrlev==0);
+        AMREX_ASSERT(mglev+1==this->m_num_mg_levels[0] || mglev==0);
+        // One GPU reduction instead of up to three.  Each value is computed
+        // exactly as in xdoty (amrex::Dot with the dot mask) and
+        // FabArray::norminf.
+        const auto& mask = (mglev+1 == this->m_num_mg_levels[0]) ? m_bottom_dot_mask : m_coarse_dot_mask;
+        const int ncomp = y0.nComp();
+        const bool has1 = x1 != nullptr;
+        const bool hasz = z != nullptr;
+        auto const& mma  = mask.const_arrays();
+        auto const& x0ma = x0.const_arrays();
+        auto const& y0ma = y0.const_arrays();
+        auto const& x1ma = has1 ? x1->const_arrays() : x0ma;
+        auto const& y1ma = has1 ? y1->const_arrays() : y0ma;
+        auto const& zma  = hasz ? z->const_arrays() : x0ma;
+        Math::detail::AbsNanToInf<RT> const absinf{};
+        auto const hv = ParReduce(TypeList<ReduceOpSum,ReduceOpSum,ReduceOpMax>{},
+                                  TypeList<RT,RT,RT>{}, x0, IntVect(0), ncomp,
+        [=] AMREX_GPU_DEVICE (int b, int i, int j, int k, int n) noexcept
+            -> GpuTuple<RT,RT,RT>
+        {
+            auto m = RT(mma[b](i,j,k));
+            RT d0 = (m != 0) ? m * x0ma[b](i,j,k,n) * y0ma[b](i,j,k,n) : RT(0.0);
+            RT d1 = (has1 && m != 0) ? m * x1ma[b](i,j,k,n) * y1ma[b](i,j,k,n) : RT(0.0);
+            RT nm = hasz ? absinf(zma[b](i,j,k,n)) : RT(0.0);
+            return {d0, d1, nm};
+        });
+        return {amrex::get<0>(hv), amrex::get<1>(hv), amrex::get<2>(hv)};
+    }
+#endif
+    return MLLinOpT<MF>::xdotyNormInfLocal(amrlev, mglev, x0, y0, x1, y1, z);
+}
+
+template <typename MF>
+auto
 MLNodeLinOpT<MF>::dotProductPrecond (Vector<MF const*> const& x,
                                      Vector<MF const*> const& y) const -> RT
 {

@@ -469,6 +469,12 @@ public:
      */
     RT xdoty (int amrlev, int mglev, const MF& x, const MF& y, bool local) const final;
 
+    //! Fused dot products and infinity norm; see MLLinOpT::xdotyNormInfLocal.
+    MLDotsNormInf<RT> xdotyNormInfLocal (int amrlev, int mglev,
+                                         const MF& x0, const MF& y0,
+                                         const MF* x1, const MF* y1,
+                                         const MF* z) const final;
+
     /**
      * \brief Dot product over the composite AMR hierarchy, excluding cells
      * covered by finer levels (used when the operator is a preconditioner).
@@ -2848,6 +2854,42 @@ MLCellLinOpT<MF>::xdoty (int /*amrlev*/, int /*mglev*/, const MF& x, const MF& y
         ParallelAllReduce::Sum(result, ParallelContext::CommunicatorSub());
     }
     return result;
+}
+
+template <typename MF>
+auto
+MLCellLinOpT<MF>::xdotyNormInfLocal (int amrlev, int mglev, const MF& x0, const MF& y0,
+                                     const MF* x1, const MF* y1, const MF* z) const
+    -> MLDotsNormInf<RT>
+{
+    AMREX_ASSERT((x1 == nullptr) == (y1 == nullptr));
+#ifdef AMREX_USE_GPU
+    if (Gpu::inLaunchRegion()) {
+        // One GPU reduction instead of up to three.  Each value is summed
+        // exactly as in amrex::Dot and FabArray::norminf.
+        const int ncomp = this->getNComp();
+        const bool has1 = x1 != nullptr;
+        const bool hasz = z != nullptr;
+        auto const& x0ma = x0.const_arrays();
+        auto const& y0ma = y0.const_arrays();
+        auto const& x1ma = has1 ? x1->const_arrays() : x0ma;
+        auto const& y1ma = has1 ? y1->const_arrays() : y0ma;
+        auto const& zma  = hasz ? z->const_arrays() : x0ma;
+        Math::detail::AbsNanToInf<RT> const absinf{};
+        auto const hv = ParReduce(TypeList<ReduceOpSum,ReduceOpSum,ReduceOpMax>{},
+                                  TypeList<RT,RT,RT>{}, x0, IntVect(0), ncomp,
+        [=] AMREX_GPU_DEVICE (int b, int i, int j, int k, int n) noexcept
+            -> GpuTuple<RT,RT,RT>
+        {
+            RT d0 = x0ma[b](i,j,k,n) * y0ma[b](i,j,k,n);
+            RT d1 = has1 ? x1ma[b](i,j,k,n) * y1ma[b](i,j,k,n) : RT(0.0);
+            RT nm = hasz ? absinf(zma[b](i,j,k,n)) : RT(0.0);
+            return {d0, d1, nm};
+        });
+        return {amrex::get<0>(hv), amrex::get<1>(hv), amrex::get<2>(hv)};
+    }
+#endif
+    return MLLinOpT<MF>::xdotyNormInfLocal(amrlev, mglev, x0, y0, x1, y1, z);
 }
 
 template <typename MF>

@@ -139,6 +139,12 @@ public:
     //! Dot-product helper.
     RT xdoty (int amrlev, int mglev, const MF& x, const MF& y, bool local) const final;
 
+    //! Fused dot products and infinity norm; see MLLinOpT::xdotyNormInfLocal.
+    MLDotsNormInf<RT> xdotyNormInfLocal (int amrlev, int mglev,
+                                         const MF& x0, const MF& y0,
+                                         const MF* x1, const MF* y1,
+                                         const MF* z) const final;
+
     //! Dot product used when the operator acts as a preconditioner.
     RT dotProductPrecond (Vector<MF const*> const& x,
                           Vector<MF const*> const& y) const final;

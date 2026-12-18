@@ -127,6 +127,17 @@ public:
      */
     [[nodiscard]] RT norm_inf (const MF& res, bool local = false);
     /**
+     * \brief Up to two dot products and an infinity norm with one reduction.
+     *
+     * \param x0, y0 Vectors of the first dot product.
+     * \param x1, y1 Vectors of the second dot product, or null.
+     * \param z      Vector whose infinity norm is measured, or null.
+     * \return The dot products and the norm, reduced over the bottom communicator.
+     */
+    [[nodiscard]] MLDotsNormInf<RT> dots_norm_inf (const MF& x0, const MF& y0,
+                                                   const MF* x1, const MF* y1,
+                                                   const MF* z);
+    /**
      * \brief Raw BiCGStab implementation mirroring the high-level solve() signature.
      *
      * \param solnL   Solution vector (initial guess on input).
@@ -218,8 +229,12 @@ MLCGSolverT<MF>::solve_bicgstab (MF& sol, const MF& rhs, RT eps_rel, RT eps_abs)
     Lp.normalize(amrlev, mglev, r);
     LocalCopy(rh, r, 0,0,ncomp,nghost);
 
-    RT rnorm = norm_inf(r);
+    // Each residual norm is reduced together with the dot product that
+    // follows it, here rho = rh.r of the first iteration.
+    auto red = dots_norm_inf(rh, r, nullptr, nullptr, &r);
+    RT rnorm = red.norminf;
     const RT rnorm0 = rnorm;
+    RT rho = red.dot0;
 
     if ( verbose > 0 )
     {
@@ -245,7 +260,6 @@ MLCGSolverT<MF>::solve_bicgstab (MF& sol, const MF& rhs, RT eps_rel, RT eps_abs)
 
     for (; iter <= maxiter; ++iter)
     {
-        const RT rho = dotxy(rh,r);
         if ( rho == 0 )
         {
             ret = 1; break;
@@ -286,7 +300,15 @@ MLCGSolverT<MF>::solve_bicgstab (MF& sol, const MF& rhs, RT eps_rel, RT eps_abs)
             Saxpy(r,  -alpha, v, 0, 0, ncomp, nghost); // r += -alpha * v
         }
 
-        rnorm = norm_inf(r);
+        // t = A r is computed before the half-step convergence check, so
+        // that the norm of r is reduced together with t.t and t.r.  If the
+        // check passes, this apply is not needed, but that happens at most
+        // once per solve.
+        Lp.apply(amrlev, mglev, t, r, MLLinOpT<MF>::BCMode::Homogeneous, MLLinOpT<MF>::StateMode::Correction);
+        Lp.normalize(amrlev, mglev, t);
+
+        red = dots_norm_inf(t, t, &t, &r, &r);
+        rnorm = red.norminf;
 
         if ( verbose > 2 && ParallelDescriptor::IOProcessor() )
         {
@@ -298,22 +320,9 @@ MLCGSolverT<MF>::solve_bicgstab (MF& sol, const MF& rhs, RT eps_rel, RT eps_abs)
 
         if ( rnorm < eps_rel*rnorm0 || rnorm < eps_abs ) { break; }
 
-        Lp.apply(amrlev, mglev, t, r, MLLinOpT<MF>::BCMode::Homogeneous, MLLinOpT<MF>::StateMode::Correction);
-        Lp.normalize(amrlev, mglev, t);
-        //
-        // This is a little funky.  I want to elide one of the reductions
-        // in the following two dotxy()s.  We do that by calculating the "local"
-        // values and then reducing the two local values at the same time.
-        //
-        RT tvals[2] = { dotxy(t,t,true), dotxy(t,r,true) };
-
-        BL_PROFILE_VAR("MLCGSolver::ParallelAllReduce", blp_par);
-        ParallelAllReduce::Sum(tvals,2,Lp.BottomCommunicator());
-        BL_PROFILE_VAR_STOP(blp_par);
-
-        if ( tvals[0] != RT(0.0) )
+        if ( red.dot0 != RT(0.0) )
         {
-            omega = tvals[1]/tvals[0];
+            omega = red.dot1/red.dot0;
         }
         else
         {
@@ -327,7 +336,9 @@ MLCGSolverT<MF>::solve_bicgstab (MF& sol, const MF& rhs, RT eps_rel, RT eps_abs)
             Saxpy(r,  -omega, t, 0, 0, ncomp, nghost); // r += -omega * t
         }
 
-        rnorm = norm_inf(r);
+        // The norm of r and rho = rh.r of the next iteration.
+        red = dots_norm_inf(rh, r, nullptr, nullptr, &r);
+        rnorm = red.norminf;
 
         if ( verbose > 2 )
         {
@@ -344,6 +355,7 @@ MLCGSolverT<MF>::solve_bicgstab (MF& sol, const MF& rhs, RT eps_rel, RT eps_abs)
             ret = 4; break;
         }
         rho_1 = rho;
+        rho = red.dot0;
     }
 
     if ( verbose > 0 )
@@ -534,6 +546,17 @@ MLCGSolverT<MF>::dotxy (const MF& r, const MF& z, bool local) -> RT
     if (!local) { BL_PROFILE_VAR_START(blp_par); }
     RT result = Lp.xdoty(amrlev, mglev, r, z, local);
     if (!local) { BL_PROFILE_VAR_STOP(blp_par); }
+    return result;
+}
+
+template <typename MF>
+auto
+MLCGSolverT<MF>::dots_norm_inf (const MF& x0, const MF& y0, const MF* x1, const MF* y1,
+                                const MF* z) -> MLDotsNormInf<RT>
+{
+    auto result = Lp.xdotyNormInfLocal(amrlev, mglev, x0, y0, x1, y1, z);
+    BL_PROFILE("MLCGSolver::ParallelAllReduce");
+    MLDotsNormInfAllReduce(result, Lp.BottomCommunicator());
     return result;
 }
 
